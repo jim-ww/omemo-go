@@ -239,6 +239,15 @@ func (m *Manager) SyncDevices(ctx context.Context, jid string) error {
 	return m.store.SetDevices(ctx, jid, list.Devices)
 }
 
+// KnownDevices returns the device list currently cached for jid, without
+// touching the network - what the next EncryptMessage to jid would actually
+// encrypt for. Callers use it to tell "we have no devices for this peer"
+// apart from "we have a stale set", which an encrypt that succeeds against
+// the wrong devices otherwise makes indistinguishable.
+func (m *Manager) KnownDevices(ctx context.Context, jid string) ([]DeviceID, error) {
+	return m.store.Devices(ctx, jid)
+}
+
 func (m *Manager) devicesFor(ctx context.Context, jid string) ([]DeviceID, error) {
 	devices, err := m.store.Devices(ctx, jid)
 	if err != nil {
