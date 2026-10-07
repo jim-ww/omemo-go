@@ -5,6 +5,12 @@
 // happen - it never implements cryptography itself.
 package omemo
 
+import (
+	"crypto/rand"
+	"fmt"
+	"math/big"
+)
+
 // Protocol distinguishes the two OMEMO wire protocols this library can
 // speak. They share the Double Ratchet and X3DH DH-chain machinery but
 // differ in identity key type, payload cipher, and wire format - see
@@ -104,4 +110,36 @@ func (s TrustState) String() string {
 	default:
 		return "undecided"
 	}
+}
+
+// MaxDeviceID is the largest device ID OMEMO permits. XEP-0384 specifies a
+// device ID as "a randomly generated integer between 1 and 2^31 - 1", and
+// that upper bound is not cosmetic: every libsignal-derived implementation
+// (Conversations, Dino, Gajim's plugin, ...) parses the sid/rid attributes
+// into a *signed* 32-bit integer. A device ID above this bound is unsigned-
+// only, so those clients throw while parsing the stanza header and drop the
+// ENTIRE message - including the keys in it addressed to their own devices,
+// not just ours. One out-of-range device in a recipient list is therefore
+// enough to make every message silently undeliverable to every
+// libsignal-based client in that chat.
+const MaxDeviceID DeviceID = 1<<31 - 1
+
+// Valid reports whether d is in OMEMO's permitted device ID range
+// (1..MaxDeviceID). Zero is excluded as well as out-of-range: XEP-0384's
+// range starts at 1, and libsignal treats 0 as "no device".
+func (d DeviceID) Valid() bool { return d >= 1 && d <= MaxDeviceID }
+
+// GenerateDeviceID draws a uniformly random device ID in OMEMO's permitted
+// range (1..MaxDeviceID). Use it rather than taking four random bytes as a
+// uint32: half of those values exceed MaxDeviceID and produce a device no
+// libsignal-based client can talk to (see MaxDeviceID).
+func GenerateDeviceID() (DeviceID, error) {
+	// MaxDeviceID values are possible (1..MaxDeviceID), drawn as 0..Max-1
+	// then shifted - rand.Int's bound is exclusive, and a modulo of a raw
+	// 32-bit draw would be biased.
+	n, err := rand.Int(rand.Reader, big.NewInt(int64(MaxDeviceID)))
+	if err != nil {
+		return 0, fmt.Errorf("generate device id: %w", err)
+	}
+	return DeviceID(n.Uint64()) + 1, nil
 }

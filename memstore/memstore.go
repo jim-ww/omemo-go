@@ -156,6 +156,13 @@ func (s *Store) DeleteSession(_ context.Context, dev omemo.Device) error {
 	return nil
 }
 
+func (s *Store) DeleteAllSessions(context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sessions = make(map[omemo.Device][]byte)
+	return nil
+}
+
 func (s *Store) Trust(_ context.Context, identityKey []byte) (omemo.TrustState, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

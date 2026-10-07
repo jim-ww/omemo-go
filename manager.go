@@ -83,6 +83,13 @@ func NewManager(ctx context.Context, store Store, transport Transport, protocol 
 // MUST be called exactly once for a new Store, before NewManager, with the
 // same protocol NewManager will later be called with.
 func InitIdentity(ctx context.Context, store Store, jid string, deviceID DeviceID, protocol Protocol) error {
+	// Rejected rather than silently clamped: an out-of-range ID here is a
+	// caller generating device IDs over the full uint32 range, and a
+	// clamped-but-accepted identity would hide that bug until some peer's
+	// libsignal client started dropping whole messages. See MaxDeviceID.
+	if !deviceID.Valid() {
+		return fmt.Errorf("%w: %d", ErrInvalidDeviceID, deviceID)
+	}
 	idKey, err := signal.GenerateIdentityKey(signal.Protocol(protocol))
 	if err != nil {
 		return fmt.Errorf("generate identity key: %w", err)
@@ -593,4 +600,53 @@ func (m *Manager) signedPreKeyByID(ctx context.Context, id uint32) (SignedPreKey
 	}
 
 	return SignedPreKeyRecord{}, fmt.Errorf("unknown signed prekey id %d", id)
+}
+
+// RotateDeviceID replaces this account's own device ID with newID, keeping
+// the identity key pair (and therefore the fingerprint peers may already
+// have verified), the prekey pool and every established session intact. It
+// exists for one specific repair: an identity created with a device ID
+// outside OMEMO's permitted range (see MaxDeviceID), which no
+// libsignal-based peer can address, has to be re-numbered rather than
+// re-keyed - regenerating the identity key would reset trust for every peer
+// and lose every session for a problem that is only ever about the number.
+//
+// Every session is discarded, however, and that is not optional: a peer
+// addresses its half of a session by OUR device ID, so after re-numbering,
+// messages we sent over a surviving session would name a sender device the
+// peer has no session for and could only ever fail to decrypt. Dropping
+// them forces the next message to each peer to carry a fresh X3DH key
+// exchange, which is what lets the far side bind a session to the new ID.
+// Trust decisions survive (they are keyed by identity key, which doesn't
+// change), so no peer has to re-verify anything.
+//
+// Rotation is not complete when this returns. The caller still owns the
+// transport-side half, in this order: publish the bundle (so the new device
+// is reachable before anyone is told to use it), then publish a device list
+// with oldID replaced by newID, then delete oldID's now-orphaned bundle
+// node. Peers pick the change up from the device-list push: they stop
+// encrypting to oldID and X3DH a fresh session against the new bundle.
+//
+// Returns ErrInvalidDeviceID if newID is out of range, so a caller
+// generating replacements carelessly can't swap one unusable ID for
+// another.
+func (m *Manager) RotateDeviceID(ctx context.Context, newID DeviceID) error {
+	if !newID.Valid() {
+		return fmt.Errorf("%w: %d", ErrInvalidDeviceID, newID)
+	}
+	if newID == m.localDevice.ID {
+		return nil
+	}
+	next := Device{JID: m.localDevice.JID, ID: newID}
+	if err := m.store.SetLocalDevice(ctx, next); err != nil {
+		return fmt.Errorf("store rotated local device: %w", err)
+	}
+	m.localDevice = next
+	// After the ID is committed, not before: a crash between the two leaves
+	// sessions that are merely stale (they rebuild on next use), whereas the
+	// reverse order would leave the old ID published with its sessions gone.
+	if err := m.store.DeleteAllSessions(ctx); err != nil {
+		return fmt.Errorf("discard sessions after device id rotation: %w", err)
+	}
+	return nil
 }

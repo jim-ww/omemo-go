@@ -69,6 +69,13 @@ type SessionStore interface {
 	Session(ctx context.Context, dev Device) (data []byte, ok bool, err error)
 	PutSession(ctx context.Context, dev Device, data []byte) error
 	DeleteSession(ctx context.Context, dev Device) error
+	// DeleteAllSessions discards every session this device holds, with every
+	// peer. Only Manager.RotateDeviceID needs it: a peer's session with us
+	// is keyed by our device ID, so re-numbering ourselves makes all of them
+	// unaddressable from the far side, and the only way back is for every
+	// session to be rebuilt by a fresh X3DH handshake. Deleting no rows is
+	// not an error.
+	DeleteAllSessions(ctx context.Context) error
 }
 
 // TrustStore persists trust decisions. Trust is bound to an identity key

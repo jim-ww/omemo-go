@@ -54,3 +54,8 @@ func (e *DeviceError) Error() string {
 }
 
 func (e *DeviceError) Unwrap() error { return e.Err }
+
+// ErrInvalidDeviceID is returned when a device ID outside OMEMO's permitted
+// 1..MaxDeviceID range is offered as this device's own ID (InitIdentity,
+// RotateDeviceID). See MaxDeviceID for why the upper bound matters.
+var ErrInvalidDeviceID = errors.New("omemo: device id out of range (must be 1..2^31-1)")
