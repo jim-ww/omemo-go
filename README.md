@@ -61,6 +61,9 @@ if err != nil {
 }
 // deliver msg via your own XMPP stanza-sending code
 
+// A group chat: one message for every member's devices at once.
+msg, deviceErrs, err = mgr.EncryptMessageTo(ctx, []string{"bob@example.com", "carol@example.com"}, []byte("hello all"))
+
 // On the receiving side, hand a parsed incoming EncryptedMessage to:
 plaintext, err := mgr.DecryptMessage(ctx, msg)
 ```

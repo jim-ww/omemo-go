@@ -218,3 +218,51 @@ func testUntrustedDeviceIsSkipped(t *testing.T, protocol omemo.Protocol) {
 		t.Fatalf("expected one ErrUntrustedDevice, got %v", devErrs)
 	}
 }
+
+func TestEncryptMessageTo(t *testing.T) {
+	for _, protocol := range protocols {
+		t.Run(protocol.String(), func(t *testing.T) { testEncryptMessageTo(t, protocol) })
+	}
+}
+
+// testEncryptMessageTo checks one message encrypted for several recipients
+// is readable by each of them and by the sender's other device, and that a
+// recipient with no device list only costs that recipient.
+func testEncryptMessageTo(t *testing.T, protocol omemo.Protocol) {
+	ctx := context.Background()
+	net := newFakeNetwork()
+
+	alice := setup(t, ctx, net, "alice@example.com", 1, protocol)
+	// Distinct device IDs: legacy OMEMO keys name a device by its ID alone.
+	bob := setup(t, ctx, net, "bob@example.com", 11, protocol)
+	carol := setup(t, ctx, net, "carol@example.com", 12, protocol)
+	alicePhone := setup(t, ctx, net, "alice@example.com", 2, protocol)
+	if err := (fakeTransport{net: net}).PublishDeviceList(ctx, omemo.DeviceList{JID: "alice@example.com", Devices: []omemo.DeviceID{1, 2}}); err != nil {
+		t.Fatal(err)
+	}
+
+	msg, devErrs, err := alice.EncryptMessageTo(ctx, []string{"bob@example.com", "carol@example.com", "dave@example.com", "bob@example.com"}, []byte("hello all"))
+	if err != nil {
+		t.Fatalf("EncryptMessageTo: %v", err)
+	}
+	if len(devErrs) != 1 || devErrs[0].Device.JID != "dave@example.com" || devErrs[0].Device.ID != 0 {
+		t.Fatalf("device errors = %v, want one for dave", devErrs)
+	}
+	if len(msg.Keys) != 3 {
+		t.Fatalf("keys = %d, want bob's, carol's and alice's other device's", len(msg.Keys))
+	}
+	for name, mgr := range map[string]*omemo.Manager{"bob": bob, "carol": carol, "alice's phone": alicePhone} {
+		pt, err := mgr.DecryptMessage(ctx, msg)
+		if err != nil {
+			t.Fatalf("%s decrypting: %v", name, err)
+		}
+		if string(pt) != "hello all" {
+			t.Errorf("%s read %q", name, pt)
+		}
+	}
+
+	kt, _, err := alice.EncryptKeyTransportTo(ctx, []string{"bob@example.com", "carol@example.com"})
+	if err != nil || kt.Payload != nil || len(kt.Keys) != 3 {
+		t.Errorf("key transport = %+v, %v", kt, err)
+	}
+}

@@ -270,7 +270,16 @@ func (m *Manager) devicesFor(ctx context.Context, jid string) ([]DeviceID, error
 // error is non-nil only if no recipient could be encrypted for at all;
 // per-device failures are always reported in the returned slice.
 func (m *Manager) EncryptMessage(ctx context.Context, jid string, plaintext []byte) (*EncryptedMessage, []DeviceError, error) {
-	return m.encrypt(ctx, jid, plaintext)
+	return m.encrypt(ctx, []string{jid}, plaintext)
+}
+
+// EncryptMessageTo is EncryptMessage for several recipients at once, as a
+// group chat needs: one payload, its key wrapped for every known device of
+// each of jids and of the local account. A recipient whose device list
+// can't be had is reported in the returned slice, as a DeviceError with a
+// zero device ID, rather than failing the others.
+func (m *Manager) EncryptMessageTo(ctx context.Context, jids []string, plaintext []byte) (*EncryptedMessage, []DeviceError, error) {
+	return m.encrypt(ctx, jids, plaintext)
 }
 
 // EncryptKeyTransport builds a key-transport message: it establishes or
@@ -279,7 +288,13 @@ func (m *Manager) EncryptMessage(ctx context.Context, jid string, plaintext []by
 // typically send this proactively to warm sessions ahead of an actual
 // message, or to recover from a broken session.
 func (m *Manager) EncryptKeyTransport(ctx context.Context, jid string) (*EncryptedMessage, []DeviceError, error) {
-	return m.encrypt(ctx, jid, nil)
+	return m.encrypt(ctx, []string{jid}, nil)
+}
+
+// EncryptKeyTransportTo is EncryptKeyTransport for several recipients at
+// once, see EncryptMessageTo.
+func (m *Manager) EncryptKeyTransportTo(ctx context.Context, jids []string) (*EncryptedMessage, []DeviceError, error) {
+	return m.encrypt(ctx, jids, nil)
 }
 
 // ResetSession discards any session (good or broken) held with dev, so the
@@ -304,38 +319,51 @@ func (m *Manager) ResetSession(ctx context.Context, dev Device) error {
 	return nil
 }
 
-// recipientDevices returns jid's known devices, plus - unless jid is
-// already the local account's own bare JID - the local account's other
-// known devices, so a sent message can be decrypted by the sender's own
-// other clients too.
-func (m *Manager) recipientDevices(ctx context.Context, jid string) ([]Device, error) {
-	deviceIDs, err := m.devicesFor(ctx, jid)
-	if err != nil {
-		return nil, err
-	}
-	devices := make([]Device, 0, len(deviceIDs)+1)
-	for _, id := range deviceIDs {
-		devices = append(devices, Device{JID: jid, ID: id})
+// recipientDevices returns the known devices of each of jids, plus the
+// local account's other known devices, so a sent message can be decrypted
+// by the sender's own other clients too. With a single recipient, failing
+// to know its devices is an error; with several, it is reported for that
+// recipient alone (a zero device ID) and the others still get theirs.
+func (m *Manager) recipientDevices(ctx context.Context, jids []string) ([]Device, []DeviceError, error) {
+	var devices []Device
+	var failed []DeviceError
+	seen := map[string]bool{}
+	for _, jid := range jids {
+		if seen[jid] {
+			continue
+		}
+		seen[jid] = true
+		deviceIDs, err := m.devicesFor(ctx, jid)
+		if err != nil {
+			if len(jids) == 1 {
+				return nil, nil, err
+			}
+			failed = append(failed, DeviceError{Device: Device{JID: jid}, Err: err})
+			continue
+		}
+		for _, id := range deviceIDs {
+			devices = append(devices, Device{JID: jid, ID: id})
+		}
 	}
 
-	if jid == m.localDevice.JID {
-		return devices, nil
+	if seen[m.localDevice.JID] {
+		return devices, failed, nil
 	}
 	// Best-effort: not knowing our own other devices shouldn't block sending
-	// to the actual recipient, so a fetch failure here is silently ignored
+	// to the actual recipients, so a fetch failure here is silently ignored
 	// rather than propagated.
 	ownIDs, err := m.devicesFor(ctx, m.localDevice.JID)
 	if err != nil {
-		return devices, nil
+		return devices, failed, nil
 	}
 	for _, id := range ownIDs {
 		devices = append(devices, Device{JID: m.localDevice.JID, ID: id})
 	}
-	return devices, nil
+	return devices, failed, nil
 }
 
-func (m *Manager) encrypt(ctx context.Context, jid string, plaintext []byte) (*EncryptedMessage, []DeviceError, error) {
-	devices, err := m.recipientDevices(ctx, jid)
+func (m *Manager) encrypt(ctx context.Context, jids []string, plaintext []byte) (*EncryptedMessage, []DeviceError, error) {
+	devices, deviceErrs, err := m.recipientDevices(ctx, jids)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -350,7 +378,6 @@ func (m *Manager) encrypt(ctx context.Context, jid string, plaintext []byte) (*E
 	}
 
 	msg := &EncryptedMessage{Sender: m.localDevice, Payload: ciphertext, IV: iv}
-	var deviceErrs []DeviceError
 
 	for _, dev := range devices {
 		if dev == m.localDevice {
