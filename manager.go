@@ -1,6 +1,7 @@
 package omemo
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"fmt"
@@ -37,7 +38,16 @@ type Manager struct {
 
 	locksMu sync.Mutex
 	locks   map[Device]*sync.Mutex
+
+	// heartbeatKeys is, per device, the ratchet key a heartbeat was last
+	// called for, so one is called for once per sending chain.
+	heartbeatMu   sync.Mutex
+	heartbeatKeys map[Device][]byte
 }
+
+// HeartbeatCounter is the message number in its sending chain from which a
+// message calls for a heartbeat (XEP-0384 §6).
+const HeartbeatCounter = 53
 
 // Option configures optional Manager behavior.
 type Option func(*Manager)
@@ -73,6 +83,8 @@ func NewManager(ctx context.Context, store Store, transport Transport, protocol 
 		identityKey: idKey,
 		localDevice: dev,
 		locks:       make(map[Device]*sync.Mutex),
+
+		heartbeatKeys: make(map[Device][]byte),
 	}
 	for _, opt := range opts {
 		opt(m)
@@ -537,12 +549,34 @@ func (m *Manager) putSession(ctx context.Context, dev Device, sess *signal.Sessi
 	return nil
 }
 
-// DecryptMessage decrypts an incoming EncryptedMessage. If msg carries a
-// KeyExchange for this device, a new session is established as the
-// responding party; otherwise an existing session is required.
+// Decrypted is what decrypting a message gives.
+type Decrypted struct {
+	// Plaintext is the message's payload, nil for a key transport.
+	Plaintext []byte
+	// KeyExchange is set when the message built a new session with its
+	// sender, who should be answered with an empty message
+	// (EncryptKeyTransportFor) so it stops sending key exchanges
+	// (XEP-0384 §6).
+	KeyExchange bool
+	// Heartbeat is set for the first message of its sender's sending chain
+	// numbered HeartbeatCounter or more: it should be answered with an
+	// empty message, which moves the ratchet on (XEP-0384 §6).
+	Heartbeat bool
+}
+
+// DecryptMessage decrypts an incoming EncryptedMessage; see Decrypt.
 //
 // The returned plaintext is nil for a key-transport message.
 func (m *Manager) DecryptMessage(ctx context.Context, msg *EncryptedMessage) ([]byte, error) {
+	d, err := m.Decrypt(ctx, msg)
+	return d.Plaintext, err
+}
+
+// Decrypt decrypts an incoming EncryptedMessage, saying what it calls for
+// besides. If msg carries a KeyExchange for this device, a new session is
+// established as the responding party; otherwise an existing session is
+// required.
+func (m *Manager) Decrypt(ctx context.Context, msg *EncryptedMessage) (Decrypted, error) {
 	var key *RecipientKey
 	for i := range msg.Keys {
 		if msg.Keys[i].Device == m.localDevice.ID {
@@ -551,7 +585,7 @@ func (m *Manager) DecryptMessage(ctx context.Context, msg *EncryptedMessage) ([]
 		}
 	}
 	if key == nil {
-		return nil, ErrOwnDeviceKeyMissing
+		return Decrypted{}, ErrOwnDeviceKeyMissing
 	}
 
 	lock := m.deviceLock(msg.Sender)
@@ -560,25 +594,43 @@ func (m *Manager) DecryptMessage(ctx context.Context, msg *EncryptedMessage) ([]
 
 	sess, dataToDecrypt, err := m.getOrCreateSessionForIncoming(ctx, msg.Sender, key)
 	if err != nil {
-		return nil, fmt.Errorf("establish session: %w", err)
+		return Decrypted{}, fmt.Errorf("establish session: %w", err)
 	}
 
 	keyMaterial, err := sess.Decrypt(dataToDecrypt)
 	if err != nil {
-		return nil, fmt.Errorf("ratchet decrypt: %w", err)
+		return Decrypted{}, fmt.Errorf("ratchet decrypt: %w", err)
 	}
 	if err := m.putSession(ctx, msg.Sender, sess); err != nil {
-		return nil, err
+		return Decrypted{}, err
 	}
 
+	d := Decrypted{KeyExchange: key.KeyExchange != nil, Heartbeat: m.callsForHeartbeat(msg.Sender, dataToDecrypt)}
 	if msg.Payload == nil {
-		return nil, nil
+		return d, nil
 	}
-	plaintext, err := signal.DecryptPayload(signal.Protocol(m.protocol), keyMaterial, msg.IV, msg.Payload)
+	d.Plaintext, err = signal.DecryptPayload(signal.Protocol(m.protocol), keyMaterial, msg.IV, msg.Payload)
 	if err != nil {
-		return nil, fmt.Errorf("decrypt payload: %w", err)
+		return Decrypted{}, fmt.Errorf("decrypt payload: %w", err)
 	}
-	return plaintext, nil
+	return d, nil
+}
+
+// callsForHeartbeat reports whether data, a message from sender that just
+// decrypted, is the first of its sending chain numbered HeartbeatCounter or
+// more.
+func (m *Manager) callsForHeartbeat(sender Device, data []byte) bool {
+	counter, ratchetKey, err := signal.Header(signal.Protocol(m.protocol), data)
+	if err != nil || counter < HeartbeatCounter {
+		return false
+	}
+	m.heartbeatMu.Lock()
+	defer m.heartbeatMu.Unlock()
+	if bytes.Equal(m.heartbeatKeys[sender], ratchetKey) {
+		return false
+	}
+	m.heartbeatKeys[sender] = bytes.Clone(ratchetKey)
+	return true
 }
 
 // getOrCreateSessionForIncoming returns a session ready to decrypt key.Data

@@ -318,3 +318,57 @@ func TestEncryptKeyTransportFor(t *testing.T) {
 		})
 	}
 }
+
+// TestDecryptKeyExchangeAndHeartbeat checks Decrypt says when a message
+// built a session, and calls for a heartbeat at the first message numbered
+// HeartbeatCounter in a sending chain, once, the chain starting over once
+// the heartbeat is answered (XEP-0384 §6).
+func TestDecryptKeyExchangeAndHeartbeat(t *testing.T) {
+	for _, protocol := range protocols {
+		t.Run(protocol.String(), func(t *testing.T) {
+			ctx := context.Background()
+			net := newFakeNetwork()
+			alice := setup(t, ctx, net, "alice@example.com", 1, protocol)
+			bob := setup(t, ctx, net, "bob@example.com", 1, protocol)
+			aliceDev := omemo.Device{JID: "alice@example.com", ID: 1}
+
+			send := func() omemo.Decrypted {
+				t.Helper()
+				msg, _, err := alice.EncryptMessage(ctx, "bob@example.com", []byte("hi"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				d, err := bob.Decrypt(ctx, msg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return d
+			}
+			if d := send(); !d.KeyExchange || d.Heartbeat {
+				t.Fatalf("first message: %+v, want a key exchange only", d)
+			}
+			for n := 1; n <= omemo.HeartbeatCounter+1; n++ {
+				d := send()
+				if d.KeyExchange {
+					t.Fatalf("message %d: a key exchange again", n)
+				}
+				if want := n == omemo.HeartbeatCounter; d.Heartbeat != want {
+					t.Fatalf("message %d: heartbeat %v, want %v", n, d.Heartbeat, want)
+				}
+			}
+
+			beat, err := bob.EncryptKeyTransportFor(ctx, aliceDev)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := alice.Decrypt(ctx, beat); err != nil {
+				t.Fatal(err)
+			}
+			for n := 0; n <= omemo.HeartbeatCounter-1; n++ {
+				if d := send(); d.Heartbeat {
+					t.Fatalf("message %d after the heartbeat called for another", n)
+				}
+			}
+		})
+	}
+}
