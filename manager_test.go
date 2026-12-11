@@ -266,3 +266,27 @@ func testEncryptMessageTo(t *testing.T, protocol omemo.Protocol) {
 		t.Errorf("key transport = %+v, %v", kt, err)
 	}
 }
+
+// TestRandomPreKey checks a new session picks a random one-time prekey from
+// the bundle, not always the same one (XEP-0384 §5.4).
+func TestRandomPreKey(t *testing.T) {
+	ctx := context.Background()
+	net := newFakeNetwork()
+	setup(t, ctx, net, "bob@example.com", 1, omemo.ProtocolV2)
+	picked := map[uint32]bool{}
+	for i := range 8 {
+		alice := setup(t, ctx, net, "alice@example.com", omemo.DeviceID(10+i), omemo.ProtocolV2)
+		msg, _, err := alice.EncryptMessage(ctx, "bob@example.com", []byte("hi"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, k := range msg.Keys {
+			if k.KeyExchange != nil {
+				picked[k.KeyExchange.PreKeyID] = true
+			}
+		}
+	}
+	if len(picked) < 2 {
+		t.Errorf("8 sessions all used prekeys %v", picked)
+	}
+}

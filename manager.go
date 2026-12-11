@@ -2,7 +2,9 @@ package omemo
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
+	"math/big"
 	"sync"
 
 	"github.com/jim-ww/omemo-go/internal/signal"
@@ -474,7 +476,14 @@ func (m *Manager) getOrCreateActiveSession(ctx context.Context, dev Device) (ses
 	if len(bundle.PreKeys) == 0 {
 		return nil, nil, fmt.Errorf("peer bundle has no one-time prekeys available")
 	}
-	preKey := bundle.PreKeys[0]
+	// A random one (XEP-0384 §5.4): two devices building sessions with the
+	// same bundle at once would otherwise both pick the first, and the
+	// later one's key exchange would fail.
+	pick, err := rand.Int(rand.Reader, big.NewInt(int64(len(bundle.PreKeys))))
+	if err != nil {
+		return nil, nil, fmt.Errorf("pick a one-time prekey: %w", err)
+	}
+	preKey := bundle.PreKeys[pick.Int64()]
 
 	sess, ekPub, err := signal.NewActiveSession(
 		signal.Protocol(m.protocol), m.identityKey, bundle.IdentityKey, bundle.SignedPreKey.Public, bundle.SignedPreKey.Signature, preKey.Public,
