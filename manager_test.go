@@ -290,3 +290,31 @@ func TestRandomPreKey(t *testing.T) {
 		t.Errorf("8 sessions all used prekeys %v", picked)
 	}
 }
+
+// TestEncryptKeyTransportFor checks a key transport for one device carries
+// a key for it alone, and that it reads as one.
+func TestEncryptKeyTransportFor(t *testing.T) {
+	for _, protocol := range protocols {
+		t.Run(protocol.String(), func(t *testing.T) {
+			ctx := context.Background()
+			net := newFakeNetwork()
+			alice := setup(t, ctx, net, "alice@example.com", 1, protocol)
+			bob := setup(t, ctx, net, "bob@example.com", 1, protocol)
+			setup(t, ctx, net, "bob@example.com", 2, protocol)
+			if err := (fakeTransport{net: net}).PublishDeviceList(ctx, omemo.DeviceList{JID: "bob@example.com", Devices: []omemo.DeviceID{1, 2}}); err != nil {
+				t.Fatal(err)
+			}
+
+			msg, err := alice.EncryptKeyTransportFor(ctx, omemo.Device{JID: "bob@example.com", ID: 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(msg.Keys) != 1 || msg.Keys[0].Device != 1 || msg.Payload != nil {
+				t.Fatalf("keys %+v, payload %v; want one key, for device 1, and no payload", msg.Keys, msg.Payload)
+			}
+			if pt, err := bob.DecryptMessage(ctx, msg); err != nil || pt != nil {
+				t.Fatalf("DecryptMessage = %q, %v; want a key transport", pt, err)
+			}
+		})
+	}
+}

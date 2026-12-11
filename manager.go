@@ -299,6 +299,22 @@ func (m *Manager) EncryptKeyTransportTo(ctx context.Context, jids []string) (*En
 	return m.encrypt(ctx, jids, nil)
 }
 
+// EncryptKeyTransportFor is a key-transport message for dev alone: what
+// answers a device that just built a session with us, or a heartbeat
+// (XEP-0384 §6), neither of which is meant for any other device. A session
+// with dev is built first if there is none.
+func (m *Manager) EncryptKeyTransportFor(ctx context.Context, dev Device) (*EncryptedMessage, error) {
+	keyMaterial, _, _, err := signal.EncryptPayload(signal.Protocol(m.protocol), nil)
+	if err != nil {
+		return nil, fmt.Errorf("encrypt payload: %w", err)
+	}
+	key, err := m.encryptForDevice(ctx, dev, keyMaterial)
+	if err != nil {
+		return nil, err
+	}
+	return &EncryptedMessage{Sender: m.localDevice, Keys: []RecipientKey{key}}, nil
+}
+
 // ResetSession discards any session (good or broken) held with dev, so the
 // next message to or from it forces a brand-new session via a fresh X3DH
 // handshake against dev's currently-published bundle, instead of continuing
