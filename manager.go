@@ -314,13 +314,15 @@ func (m *Manager) EncryptKeyTransportTo(ctx context.Context, jids []string) (*En
 // EncryptKeyTransportFor is a key-transport message for dev alone: what
 // answers a device that just built a session with us, or a heartbeat
 // (XEP-0384 §6), neither of which is meant for any other device. A session
-// with dev is built first if there is none.
+// with dev is built first if there is none. Being key material only, it
+// goes to a device whose trust is undecided too, though not to a blocked
+// one (§8).
 func (m *Manager) EncryptKeyTransportFor(ctx context.Context, dev Device) (*EncryptedMessage, error) {
 	keyMaterial, _, _, err := signal.EncryptPayload(signal.Protocol(m.protocol), nil)
 	if err != nil {
 		return nil, fmt.Errorf("encrypt payload: %w", err)
 	}
-	key, err := m.encryptForDevice(ctx, dev, keyMaterial)
+	key, err := m.encryptForDeviceAs(ctx, dev, keyMaterial, true)
 	if err != nil {
 		return nil, err
 	}
@@ -429,6 +431,12 @@ func (m *Manager) encrypt(ctx context.Context, jids []string, plaintext []byte) 
 }
 
 func (m *Manager) encryptForDevice(ctx context.Context, dev Device, keyMaterial []byte) (RecipientKey, error) {
+	return m.encryptForDeviceAs(ctx, dev, keyMaterial, false)
+}
+
+// encryptForDeviceAs is encryptForDevice, for key material alone when
+// keyOnly: then only a blocked device is refused.
+func (m *Manager) encryptForDeviceAs(ctx context.Context, dev Device, keyMaterial []byte, keyOnly bool) (RecipientKey, error) {
 	lock := m.deviceLock(dev)
 	lock.Lock()
 	defer lock.Unlock()
@@ -445,7 +453,13 @@ func (m *Manager) encryptForDevice(ctx context.Context, dev Device, keyMaterial 
 	if !ok {
 		return RecipientKey{}, fmt.Errorf("no known identity key for device")
 	}
-	if err := m.checkTrust(ctx, dev, idKey); err != nil {
+	if keyOnly {
+		if state, err := m.store.Trust(ctx, idKey); err != nil {
+			return RecipientKey{}, fmt.Errorf("load trust state: %w", err)
+		} else if state == TrustUntrusted {
+			return RecipientKey{}, ErrBlockedDevice
+		}
+	} else if err := m.checkTrust(ctx, dev, idKey); err != nil {
 		return RecipientKey{}, err
 	}
 

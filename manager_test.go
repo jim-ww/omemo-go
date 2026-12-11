@@ -372,3 +372,35 @@ func TestDecryptKeyExchangeAndHeartbeat(t *testing.T) {
 		})
 	}
 }
+
+// TestKeyTransportForUndecidedDevice checks a key transport for one device
+// goes to a device whose trust is undecided, being key material only, but
+// not to a blocked one (XEP-0384 §8).
+func TestKeyTransportForUndecidedDevice(t *testing.T) {
+	ctx := context.Background()
+	net := newFakeNetwork()
+	store := memstore.New()
+	if err := omemo.InitIdentity(ctx, store, "alice@example.com", 1, omemo.ProtocolV2); err != nil {
+		t.Fatal(err)
+	}
+	alice, err := omemo.NewManager(ctx, store, fakeTransport{net: net}, omemo.ProtocolV2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setup(t, ctx, net, "bob@example.com", 1, omemo.ProtocolV2)
+	bob := omemo.Device{JID: "bob@example.com", ID: 1}
+
+	if _, err := alice.EncryptKeyTransportFor(ctx, bob); err != nil {
+		t.Fatalf("key transport to an undecided device: %v", err)
+	}
+	key, ok, err := store.RemoteIdentityKey(ctx, bob)
+	if err != nil || !ok {
+		t.Fatalf("RemoteIdentityKey: %v, %v", ok, err)
+	}
+	if err := store.SetTrust(ctx, key, omemo.TrustUntrusted); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := alice.EncryptKeyTransportFor(ctx, bob); !errors.Is(err, omemo.ErrBlockedDevice) {
+		t.Fatalf("key transport to a blocked device: %v, want ErrBlockedDevice", err)
+	}
+}
