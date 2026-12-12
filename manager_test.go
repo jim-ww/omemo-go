@@ -1,6 +1,7 @@
 package omemo_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"sync"
@@ -402,5 +403,36 @@ func TestKeyTransportForUndecidedDevice(t *testing.T) {
 	}
 	if _, err := alice.EncryptKeyTransportFor(ctx, bob); !errors.Is(err, omemo.ErrBlockedDevice) {
 		t.Fatalf("key transport to a blocked device: %v, want ErrBlockedDevice", err)
+	}
+}
+
+// TestEncryptTransportKey: a ProtocolV1 key transport hands its key to the
+// sender and, with the message's IV, to the recipient; ProtocolV2 has no
+// room for one.
+func TestEncryptTransportKey(t *testing.T) {
+	ctx := context.Background()
+	net := newFakeNetwork()
+	alice := setup(t, ctx, net, "alice@example.com", 1, omemo.ProtocolV1)
+	bob := setup(t, ctx, net, "bob@example.com", 1, omemo.ProtocolV1)
+
+	msg, key, devErrs, err := alice.EncryptTransportKey(ctx, "bob@example.com")
+	if err != nil || len(devErrs) != 0 {
+		t.Fatalf("EncryptTransportKey: %v %v", err, devErrs)
+	}
+	if len(key) != 16 || len(msg.IV) != 12 || msg.Payload != nil {
+		t.Fatalf("key %d bytes, IV %d bytes, payload %v; want 16, 12, none", len(key), len(msg.IV), msg.Payload)
+	}
+	d, err := bob.Decrypt(ctx, msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(d.TransportKey, key) || d.Plaintext != nil {
+		t.Fatalf("bob got key %x, plaintext %q; want %x", d.TransportKey, d.Plaintext, key)
+	}
+
+	alice2 := setup(t, ctx, net, "carol@example.com", 1, omemo.ProtocolV2)
+	setup(t, ctx, net, "dave@example.com", 1, omemo.ProtocolV2)
+	if _, _, _, err := alice2.EncryptTransportKey(ctx, "dave@example.com"); !errors.Is(err, omemo.ErrNoTransportKey) {
+		t.Fatalf("ProtocolV2: err = %v, want ErrNoTransportKey", err)
 	}
 }

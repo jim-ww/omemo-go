@@ -395,11 +395,6 @@ func (m *Manager) recipientDevices(ctx context.Context, jids []string) ([]Device
 }
 
 func (m *Manager) encrypt(ctx context.Context, jids []string, plaintext []byte) (*EncryptedMessage, []DeviceError, error) {
-	devices, deviceErrs, err := m.recipientDevices(ctx, jids)
-	if err != nil {
-		return nil, nil, err
-	}
-
 	keyMaterial, iv, ciphertext, err := signal.EncryptPayload(signal.Protocol(m.protocol), plaintext)
 	if err != nil {
 		return nil, nil, fmt.Errorf("encrypt payload: %w", err)
@@ -407,6 +402,40 @@ func (m *Manager) encrypt(ctx context.Context, jids []string, plaintext []byte) 
 	if plaintext == nil {
 		ciphertext = nil
 		iv = nil
+	}
+	return m.encryptKeyMaterial(ctx, jids, keyMaterial, iv, ciphertext)
+}
+
+// EncryptTransportKey is a key transport to every known device of jid (and
+// the local account's other devices) whose key the application keeps, to
+// encrypt something sent outside the message: a Jingle file transfer's
+// stream (XEP-0396). It returns the message, carrying the IV, and the
+// 16-byte AES-128-GCM key. Only ProtocolV1 has room for one: in
+// ProtocolV2 an empty message carries zeros (XEP-0384 §5.5.3).
+func (m *Manager) EncryptTransportKey(ctx context.Context, jid string) (*EncryptedMessage, []byte, []DeviceError, error) {
+	if m.protocol != ProtocolV1 {
+		return nil, nil, nil, ErrNoTransportKey
+	}
+	keyMaterial, iv, _, err := signal.EncryptPayload(signal.Protocol(m.protocol), nil)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("encrypt payload: %w", err)
+	}
+	msg, deviceErrs, err := m.encryptKeyMaterial(ctx, []string{jid}, keyMaterial, iv, nil)
+	if err != nil {
+		return nil, nil, deviceErrs, err
+	}
+	return msg, keyMaterial[:transportKeySize], deviceErrs, nil
+}
+
+// transportKeySize is the length of a ProtocolV1 transport key: AES-128.
+const transportKeySize = 16
+
+// encryptKeyMaterial wraps keyMaterial for every recipient device of jids,
+// in a message carrying iv and ciphertext.
+func (m *Manager) encryptKeyMaterial(ctx context.Context, jids []string, keyMaterial, iv, ciphertext []byte) (*EncryptedMessage, []DeviceError, error) {
+	devices, deviceErrs, err := m.recipientDevices(ctx, jids)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	msg := &EncryptedMessage{Sender: m.localDevice, Payload: ciphertext, IV: iv}
@@ -576,6 +605,10 @@ type Decrypted struct {
 	// numbered HeartbeatCounter or more: it should be answered with an
 	// empty message, which moves the ratchet on (XEP-0384 §6).
 	Heartbeat bool
+	// TransportKey is a ProtocolV1 key transport's AES-128-GCM key, for
+	// what it was sent to encrypt with the message's IV (XEP-0396); nil
+	// for a message with a payload and in ProtocolV2.
+	TransportKey []byte
 }
 
 // DecryptMessage decrypts an incoming EncryptedMessage; see Decrypt.
@@ -621,6 +654,9 @@ func (m *Manager) Decrypt(ctx context.Context, msg *EncryptedMessage) (Decrypted
 
 	d := Decrypted{KeyExchange: key.KeyExchange != nil, Heartbeat: m.callsForHeartbeat(msg.Sender, dataToDecrypt)}
 	if msg.Payload == nil {
+		if m.protocol == ProtocolV1 && len(keyMaterial) >= transportKeySize {
+			d.TransportKey = keyMaterial[:transportKeySize]
+		}
 		return d, nil
 	}
 	d.Plaintext, err = signal.DecryptPayload(signal.Protocol(m.protocol), keyMaterial, msg.IV, msg.Payload)

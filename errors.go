@@ -15,6 +15,10 @@ var ErrUntrustedDevice = errors.New("omemo: device is untrusted")
 // TrustUntrusted; such a device is always skipped regardless of a resolver.
 var ErrBlockedDevice = errors.New("omemo: device is blocked")
 
+// ErrNoTransportKey is returned by EncryptTransportKey for ProtocolV2,
+// whose key transports carry no key of the application's.
+var ErrNoTransportKey = errors.New("omemo: protocol has no transport key")
+
 // ErrNoRecipients is returned by EncryptMessage when every recipient device
 // failed, so no message could be produced at all.
 var ErrNoRecipients = errors.New("omemo: no recipient device could be encrypted for")
