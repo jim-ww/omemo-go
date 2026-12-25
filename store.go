@@ -59,7 +59,8 @@ type PreKeyStore interface {
 	PutPreKeys(ctx context.Context, recs []PreKeyRecord) error
 	// ConsumePreKey atomically fetches and deletes a one-time prekey by ID.
 	// It MUST fail if the ID is unknown or was already consumed, since OMEMO
-	// forbids reusing a one-time prekey.
+	// forbids reusing a one-time prekey: with an error wrapping
+	// ErrPreKeyNotFound.
 	ConsumePreKey(ctx context.Context, id uint32) (PreKeyRecord, error)
 }
 
@@ -96,6 +97,9 @@ type DeviceStore interface {
 	SetDevices(ctx context.Context, jid string, devices []DeviceID) error
 
 	RemoteIdentityKey(ctx context.Context, dev Device) (key []byte, ok bool, err error)
+	// PutRemoteIdentityKey stores dev's identity key, replacing any before
+	// it. It may refuse with an error, say when the key it would replace is
+	// one the user verified: then no session with the new key is stored.
 	PutRemoteIdentityKey(ctx context.Context, dev Device, key []byte) error
 }
 

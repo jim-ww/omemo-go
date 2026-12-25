@@ -639,7 +639,7 @@ func (m *Manager) Decrypt(ctx context.Context, msg *EncryptedMessage) (Decrypted
 	lock.Lock()
 	defer lock.Unlock()
 
-	sess, dataToDecrypt, err := m.getOrCreateSessionForIncoming(ctx, msg.Sender, key)
+	sess, dataToDecrypt, kx, err := m.getOrCreateSessionForIncoming(ctx, msg.Sender, key)
 	if err != nil {
 		return Decrypted{}, fmt.Errorf("establish session: %w", err)
 	}
@@ -647,6 +647,16 @@ func (m *Manager) Decrypt(ctx context.Context, msg *EncryptedMessage) (Decrypted
 	keyMaterial, err := sess.Decrypt(dataToDecrypt)
 	if err != nil {
 		return Decrypted{}, fmt.Errorf("ratchet decrypt: %w", err)
+	}
+	if kx != nil {
+		// Only now that the message proved genuine: anyone can name our
+		// published prekeys in a key exchange that isn't.
+		if _, err := m.store.ConsumePreKey(ctx, kx.preKeyID); err != nil {
+			return Decrypted{}, fmt.Errorf("establish session: consume one-time prekey %d: %w", kx.preKeyID, err)
+		}
+		if err := m.store.PutRemoteIdentityKey(ctx, msg.Sender, kx.identityKey); err != nil {
+			return Decrypted{}, fmt.Errorf("establish session: store identity key: %w", err)
+		}
 	}
 	if err := m.putSession(ctx, msg.Sender, sess); err != nil {
 		return Decrypted{}, err
@@ -683,66 +693,74 @@ func (m *Manager) callsForHeartbeat(sender Device, data []byte) bool {
 	return true
 }
 
+// incomingKeyExchange is what a key exchange's session was built from, to
+// be committed to the store once its message has decrypted.
+type incomingKeyExchange struct {
+	preKeyID    uint32
+	identityKey []byte
+}
+
 // getOrCreateSessionForIncoming returns a session ready to decrypt key.Data
 // (or, for ProtocolV1 first messages, the bytes actually returned as
 // dataToDecrypt - the embedded WhisperMessage, not the outer
-// PreKeyWhisperMessage envelope key.Data itself is).
-func (m *Manager) getOrCreateSessionForIncoming(ctx context.Context, sender Device, key *RecipientKey) (sess *signal.Session, dataToDecrypt []byte, err error) {
+// PreKeyWhisperMessage envelope key.Data itself is). kx is set for a new
+// session; nothing in the store has changed for it yet.
+func (m *Manager) getOrCreateSessionForIncoming(ctx context.Context, sender Device, key *RecipientKey) (sess *signal.Session, dataToDecrypt []byte, kx *incomingKeyExchange, err error) {
 	if key.KeyExchange == nil {
 		data, ok, err := m.store.Session(ctx, sender)
 		if err != nil {
-			return nil, nil, fmt.Errorf("load session: %w", err)
+			return nil, nil, nil, fmt.Errorf("load session: %w", err)
 		}
 		if !ok {
-			return nil, nil, ErrUnknownSession
+			return nil, nil, nil, ErrUnknownSession
 		}
 		sess, err = signal.LoadSession(signal.Protocol(m.protocol), data)
-		return sess, key.Data, err
+		return sess, key.Data, nil, err
 	}
 
+	var signedPreKeyID, preKeyID uint32
 	if m.protocol == ProtocolV1 {
-		signedPreKeyID, preKeyID, err := signal.PeekLegacyPreKeyIDs(key.Data)
+		signedPreKeyID, preKeyID, err = signal.PeekLegacyPreKeyIDs(key.Data)
 		if err != nil {
-			return nil, nil, fmt.Errorf("parsing legacy prekey message: %w", err)
+			return nil, nil, nil, fmt.Errorf("parsing legacy prekey message: %w", err)
 		}
-		spk, err := m.signedPreKeyByID(ctx, signedPreKeyID)
-		if err != nil {
-			return nil, nil, err
-		}
-		preKey, err := m.store.ConsumePreKey(ctx, preKeyID)
-		if err != nil {
-			return nil, nil, fmt.Errorf("consume one-time prekey %d: %w", preKeyID, err)
-		}
-
-		sess, peerIdentityKey, innerData, err := signal.NewPassiveSessionFromPreKeyBlob(m.identityKey, spk.Public, spk.Private, preKey.Private, key.Data)
-		if err != nil {
-			return nil, nil, fmt.Errorf("X3DH: %w", err)
-		}
-		if err := m.store.PutRemoteIdentityKey(ctx, sender, peerIdentityKey); err != nil {
-			return nil, nil, fmt.Errorf("store identity key: %w", err)
-		}
-		return sess, innerData, nil
+	} else {
+		signedPreKeyID, preKeyID = key.KeyExchange.SignedPreKeyID, key.KeyExchange.PreKeyID
 	}
-
-	kx := key.KeyExchange
-	spk, err := m.signedPreKeyByID(ctx, kx.SignedPreKeyID)
+	spk, err := m.signedPreKeyByID(ctx, signedPreKeyID)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	preKey, err := m.store.ConsumePreKey(ctx, kx.PreKeyID)
+	preKey, err := m.preKeyByID(ctx, preKeyID)
 	if err != nil {
-		return nil, nil, fmt.Errorf("consume one-time prekey %d: %w", kx.PreKeyID, err)
+		return nil, nil, nil, err
 	}
 
-	sess, err = signal.NewPassiveSession(m.identityKey, kx.IdentityKey, spk.Public, spk.Private, preKey.Private, kx.EphemeralKey)
+	identityKey := key.KeyExchange.IdentityKey
+	dataToDecrypt = key.Data
+	if m.protocol == ProtocolV1 {
+		sess, identityKey, dataToDecrypt, err = signal.NewPassiveSessionFromPreKeyBlob(m.identityKey, spk.Public, spk.Private, preKey.Private, key.Data)
+	} else {
+		sess, err = signal.NewPassiveSession(m.identityKey, identityKey, spk.Public, spk.Private, preKey.Private, key.KeyExchange.EphemeralKey)
+	}
 	if err != nil {
-		return nil, nil, fmt.Errorf("X3DH: %w", err)
+		return nil, nil, nil, fmt.Errorf("X3DH: %w", err)
 	}
+	return sess, dataToDecrypt, &incomingKeyExchange{preKeyID: preKeyID, identityKey: identityKey}, nil
+}
 
-	if err := m.store.PutRemoteIdentityKey(ctx, sender, kx.IdentityKey); err != nil {
-		return nil, nil, fmt.Errorf("store identity key: %w", err)
+// preKeyByID finds a one-time prekey without consuming it.
+func (m *Manager) preKeyByID(ctx context.Context, id uint32) (PreKeyRecord, error) {
+	recs, err := m.store.PreKeys(ctx)
+	if err != nil {
+		return PreKeyRecord{}, fmt.Errorf("load one-time prekeys: %w", err)
 	}
-	return sess, key.Data, nil
+	for _, rec := range recs {
+		if rec.ID == id {
+			return rec, nil
+		}
+	}
+	return PreKeyRecord{}, fmt.Errorf("one-time prekey %d: %w", id, ErrPreKeyNotFound)
 }
 
 func (m *Manager) signedPreKeyByID(ctx context.Context, id uint32) (SignedPreKeyRecord, error) {

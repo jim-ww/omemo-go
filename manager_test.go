@@ -436,3 +436,80 @@ func TestEncryptTransportKey(t *testing.T) {
 		t.Fatalf("ProtocolV2: err = %v, want ErrNoTransportKey", err)
 	}
 }
+
+// TestForgedKeyExchangeChangesNothing: a key exchange whose message doesn't
+// decrypt leaves the one-time prekey it names, the sender's session and
+// their identity key as they were.
+func TestForgedKeyExchangeChangesNothing(t *testing.T) {
+	for _, protocol := range protocols {
+		t.Run(protocol.String(), func(t *testing.T) {
+			ctx := context.Background()
+			net := newFakeNetwork()
+			alice := setup(t, ctx, net, "alice@example.com", 1, protocol)
+			mallory := setup(t, ctx, net, "mallory@example.com", 1, protocol)
+
+			store := memstore.New()
+			if err := omemo.InitIdentity(ctx, store, "bob@example.com", 1, protocol); err != nil {
+				t.Fatal(err)
+			}
+			bob, err := omemo.NewManager(ctx, store, fakeTransport{net: net}, protocol)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := bob.PublishBundle(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := (fakeTransport{net: net}).PublishDeviceList(ctx, omemo.DeviceList{JID: "bob@example.com", Devices: []omemo.DeviceID{1}}); err != nil {
+				t.Fatal(err)
+			}
+
+			genuine, _, err := alice.EncryptMessage(ctx, "bob@example.com", []byte("hi"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := bob.DecryptMessage(ctx, genuine); err != nil {
+				t.Fatal(err)
+			}
+			aliceDev := omemo.Device{JID: "alice@example.com", ID: 1}
+			before, err := store.PreKeyCount(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			key, _, _ := store.RemoteIdentityKey(ctx, aliceDev)
+			sess, _, _ := store.Session(ctx, aliceDev)
+
+			forged, _, err := mallory.EncryptMessage(ctx, "bob@example.com", []byte("junk"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			forged.Sender = aliceDev
+			data := bytes.Clone(forged.Keys[0].Data)
+			data[len(data)-1] ^= 1 // the MAC
+			good := forged.Keys[0].Data
+			forged.Keys[0].Data = data
+			if _, err := bob.DecryptMessage(ctx, forged); err == nil {
+				t.Fatal("forged key exchange decrypted")
+			}
+
+			if after, _ := store.PreKeyCount(ctx); after != before {
+				t.Errorf("%d one-time prekeys left, want %d", after, before)
+			}
+			if k, _, _ := store.RemoteIdentityKey(ctx, aliceDev); !bytes.Equal(k, key) {
+				t.Error("identity key replaced")
+			}
+			if s, _, _ := store.Session(ctx, aliceDev); !bytes.Equal(s, sess) {
+				t.Error("session replaced")
+			}
+
+			// The prekey still serves the genuine message, once.
+			forged.Sender = omemo.Device{JID: "mallory@example.com", ID: 1}
+			forged.Keys[0].Data = good
+			if _, err := bob.DecryptMessage(ctx, forged); err != nil {
+				t.Fatalf("genuine message after the forged one: %v", err)
+			}
+			if _, err := bob.DecryptMessage(ctx, forged); !errors.Is(err, omemo.ErrPreKeyNotFound) {
+				t.Fatalf("replayed key exchange: err = %v, want ErrPreKeyNotFound", err)
+			}
+		})
+	}
+}

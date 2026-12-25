@@ -129,7 +129,7 @@ func (s *Store) ConsumePreKey(_ context.Context, id uint32) (omemo.PreKeyRecord,
 	defer s.mu.Unlock()
 	rec, ok := s.preKeys[id]
 	if !ok {
-		return omemo.PreKeyRecord{}, fmt.Errorf("one-time prekey %d not found", id)
+		return omemo.PreKeyRecord{}, fmt.Errorf("one-time prekey %d: %w", id, omemo.ErrPreKeyNotFound)
 	}
 	delete(s.preKeys, id)
 	return rec, nil
