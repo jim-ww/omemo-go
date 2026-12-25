@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/big"
 	"sync"
+	"sync/atomic"
 
 	"github.com/jim-ww/omemo-go/internal/signal"
 )
@@ -32,17 +33,24 @@ type Manager struct {
 	protocol  Protocol
 
 	identityKey []byte
-	localDevice Device
+	localDevice atomic.Pointer[Device] // RotateDeviceID replaces it
 
 	trustResolver TrustResolver
 
 	locksMu sync.Mutex
-	locks   map[Device]*sync.Mutex
+	locks   map[Device]*deviceLock
 
 	// heartbeatKeys is, per device, the ratchet key a heartbeat was last
 	// called for, so one is called for once per sending chain.
 	heartbeatMu   sync.Mutex
 	heartbeatKeys map[Device][]byte
+}
+
+// deviceLock guards one remote device's session state; users counts who
+// holds it or waits for it, under Manager.locksMu.
+type deviceLock struct {
+	mu    sync.Mutex
+	users int
 }
 
 // HeartbeatCounter is the message number in its sending chain from which a
@@ -81,11 +89,11 @@ func NewManager(ctx context.Context, store Store, transport Transport, protocol 
 		transport:   transport,
 		protocol:    protocol,
 		identityKey: idKey,
-		localDevice: dev,
-		locks:       make(map[Device]*sync.Mutex),
+		locks:       make(map[Device]*deviceLock),
 
 		heartbeatKeys: make(map[Device][]byte),
 	}
+	m.localDevice.Store(&dev)
 	for _, opt := range opts {
 		opt(m)
 	}
@@ -126,20 +134,32 @@ func InitIdentity(ctx context.Context, store Store, jid string, deviceID DeviceI
 	return generateOneTimePreKeys(ctx, store, DefaultPreKeyCount)
 }
 
-func (m *Manager) deviceLock(dev Device) *sync.Mutex {
+// lockDevice locks dev's session state until the returned func is called.
+// Its lock is kept only while someone holds or waits for it: device IDs come
+// from whoever sends a message, so there is no end of them.
+func (m *Manager) lockDevice(dev Device) (unlock func()) {
 	m.locksMu.Lock()
-	defer m.locksMu.Unlock()
-
 	l, ok := m.locks[dev]
 	if !ok {
-		l = &sync.Mutex{}
+		l = &deviceLock{}
 		m.locks[dev] = l
 	}
-	return l
+	l.users++
+	m.locksMu.Unlock()
+	l.mu.Lock()
+
+	return func() {
+		l.mu.Unlock()
+		m.locksMu.Lock()
+		defer m.locksMu.Unlock()
+		if l.users--; l.users == 0 {
+			delete(m.locks, dev)
+		}
+	}
 }
 
 // LocalDevice returns this Manager's own device identity.
-func (m *Manager) LocalDevice() Device { return m.localDevice }
+func (m *Manager) LocalDevice() Device { return *m.localDevice.Load() }
 
 // Bundle builds this device's currently published bundle from the identity
 // and prekey state held in the Store, for publishing via PublishBundle.
@@ -164,7 +184,7 @@ func (m *Manager) Bundle(ctx context.Context) (Bundle, error) {
 	}
 
 	return Bundle{
-		Device:      m.localDevice,
+		Device:      m.LocalDevice(),
 		IdentityKey: pub,
 		SignedPreKey: SignedPreKey{
 			ID:        spk.ID,
@@ -326,7 +346,7 @@ func (m *Manager) EncryptKeyTransportFor(ctx context.Context, dev Device) (*Encr
 	if err != nil {
 		return nil, err
 	}
-	return &EncryptedMessage{Sender: m.localDevice, Keys: []RecipientKey{key}}, nil
+	return &EncryptedMessage{Sender: m.LocalDevice(), Keys: []RecipientKey{key}}, nil
 }
 
 // ResetSession discards any session (good or broken) held with dev, so the
@@ -341,9 +361,7 @@ func (m *Manager) EncryptKeyTransportFor(ctx context.Context, dev Device) (*Encr
 // EncryptKeyTransport to dev's JID, so the far side also picks up the new
 // session instead of continuing to encrypt against the one just discarded.
 func (m *Manager) ResetSession(ctx context.Context, dev Device) error {
-	lock := m.deviceLock(dev)
-	lock.Lock()
-	defer lock.Unlock()
+	defer m.lockDevice(dev)()
 
 	if err := m.store.DeleteSession(ctx, dev); err != nil {
 		return fmt.Errorf("reset session for %s device %d: %w", dev.JID, dev.ID, err)
@@ -378,18 +396,18 @@ func (m *Manager) recipientDevices(ctx context.Context, jids []string) ([]Device
 		}
 	}
 
-	if seen[m.localDevice.JID] {
+	if seen[m.LocalDevice().JID] {
 		return devices, failed, nil
 	}
 	// Best-effort: not knowing our own other devices shouldn't block sending
 	// to the actual recipients, so a fetch failure here is silently ignored
 	// rather than propagated.
-	ownIDs, err := m.devicesFor(ctx, m.localDevice.JID)
+	ownIDs, err := m.devicesFor(ctx, m.LocalDevice().JID)
 	if err != nil {
 		return devices, failed, nil
 	}
 	for _, id := range ownIDs {
-		devices = append(devices, Device{JID: m.localDevice.JID, ID: id})
+		devices = append(devices, Device{JID: m.LocalDevice().JID, ID: id})
 	}
 	return devices, failed, nil
 }
@@ -438,10 +456,10 @@ func (m *Manager) encryptKeyMaterial(ctx context.Context, jids []string, keyMate
 		return nil, nil, err
 	}
 
-	msg := &EncryptedMessage{Sender: m.localDevice, Payload: ciphertext, IV: iv}
+	msg := &EncryptedMessage{Sender: m.LocalDevice(), Payload: ciphertext, IV: iv}
 
 	for _, dev := range devices {
-		if dev == m.localDevice {
+		if dev == m.LocalDevice() {
 			continue
 		}
 
@@ -466,9 +484,7 @@ func (m *Manager) encryptForDevice(ctx context.Context, dev Device, keyMaterial 
 // encryptForDeviceAs is encryptForDevice, for key material alone when
 // keyOnly: then only a blocked device is refused.
 func (m *Manager) encryptForDeviceAs(ctx context.Context, dev Device, keyMaterial []byte, keyOnly bool) (RecipientKey, error) {
-	lock := m.deviceLock(dev)
-	lock.Lock()
-	defer lock.Unlock()
+	defer m.lockDevice(dev)()
 
 	sess, kx, err := m.getOrCreateActiveSession(ctx, dev)
 	if err != nil {
@@ -558,7 +574,7 @@ func (m *Manager) getOrCreateActiveSession(ctx context.Context, dev Device) (ses
 
 	sess, ekPub, err := signal.NewActiveSession(
 		signal.Protocol(m.protocol), m.identityKey, bundle.IdentityKey, bundle.SignedPreKey.Public, bundle.SignedPreKey.Signature, preKey.Public,
-		bundle.SignedPreKey.ID, preKey.ID, uint32(m.localDevice.ID),
+		bundle.SignedPreKey.ID, preKey.ID, uint32(m.LocalDevice().ID),
 	)
 	if err != nil {
 		return nil, nil, fmt.Errorf("X3DH: %w", err)
@@ -626,7 +642,7 @@ func (m *Manager) DecryptMessage(ctx context.Context, msg *EncryptedMessage) ([]
 func (m *Manager) Decrypt(ctx context.Context, msg *EncryptedMessage) (Decrypted, error) {
 	var key *RecipientKey
 	for i := range msg.Keys {
-		if msg.Keys[i].Device == m.localDevice.ID {
+		if msg.Keys[i].Device == m.LocalDevice().ID {
 			key = &msg.Keys[i]
 			break
 		}
@@ -635,9 +651,7 @@ func (m *Manager) Decrypt(ctx context.Context, msg *EncryptedMessage) (Decrypted
 		return Decrypted{}, ErrOwnDeviceKeyMissing
 	}
 
-	lock := m.deviceLock(msg.Sender)
-	lock.Lock()
-	defer lock.Unlock()
+	defer m.lockDevice(msg.Sender)()
 
 	sess, dataToDecrypt, kx, err := m.getOrCreateSessionForIncoming(ctx, msg.Sender, key)
 	if err != nil {
@@ -815,14 +829,14 @@ func (m *Manager) RotateDeviceID(ctx context.Context, newID DeviceID) error {
 	if !newID.Valid() {
 		return fmt.Errorf("%w: %d", ErrInvalidDeviceID, newID)
 	}
-	if newID == m.localDevice.ID {
+	if newID == m.LocalDevice().ID {
 		return nil
 	}
-	next := Device{JID: m.localDevice.JID, ID: newID}
+	next := Device{JID: m.LocalDevice().JID, ID: newID}
 	if err := m.store.SetLocalDevice(ctx, next); err != nil {
 		return fmt.Errorf("store rotated local device: %w", err)
 	}
-	m.localDevice = next
+	m.localDevice.Store(&next)
 	// After the ID is committed, not before: a crash between the two leaves
 	// sessions that are merely stale (they rebuild on next use), whereas the
 	// reverse order would leave the old ID published with its sessions gone.

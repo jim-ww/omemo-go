@@ -513,3 +513,28 @@ func TestForgedKeyExchangeChangesNothing(t *testing.T) {
 		})
 	}
 }
+
+// TestRotateDeviceIDWhileDecrypting is for the race detector.
+func TestRotateDeviceIDWhileDecrypting(t *testing.T) {
+	ctx := context.Background()
+	mgr := setup(t, ctx, newFakeNetwork(), "alice@example.com", 1, omemo.ProtocolV2)
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for i := range 20 {
+			if err := mgr.RotateDeviceID(ctx, omemo.DeviceID(i+2)); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	for range 20 {
+		_, err := mgr.DecryptMessage(ctx, &omemo.EncryptedMessage{Sender: omemo.Device{JID: "bob@example.com", ID: 1}})
+		if !errors.Is(err, omemo.ErrOwnDeviceKeyMissing) {
+			t.Errorf("err = %v, want ErrOwnDeviceKeyMissing", err)
+		}
+		mgr.LocalDevice()
+	}
+	wg.Wait()
+	if id := mgr.LocalDevice().ID; id != 21 {
+		t.Errorf("device id = %d, want 21", id)
+	}
+}
