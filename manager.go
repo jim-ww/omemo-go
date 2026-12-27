@@ -499,7 +499,7 @@ func (m *Manager) encryptForDeviceAs(ctx context.Context, dev Device, keyMateria
 		return RecipientKey{}, fmt.Errorf("no known identity key for device")
 	}
 	if keyOnly {
-		if state, err := m.store.Trust(ctx, idKey); err != nil {
+		if state, err := m.store.Trust(ctx, dev, idKey); err != nil {
 			return RecipientKey{}, fmt.Errorf("load trust state: %w", err)
 		} else if state == TrustUntrusted {
 			return RecipientKey{}, ErrBlockedDevice
@@ -519,11 +519,11 @@ func (m *Manager) encryptForDeviceAs(ctx context.Context, dev Device, keyMateria
 	return RecipientKey{Device: dev.ID, Data: data, KeyExchange: kx}, nil
 }
 
-// checkTrust enforces the trust decision for identityKey, consulting the
-// configured TrustResolver for an undecided device and persisting the
-// outcome. Caller MUST hold dev's device lock.
+// checkTrust enforces the trust decision for identityKey as dev's,
+// consulting the configured TrustResolver for an undecided device and
+// persisting the outcome. Caller MUST hold dev's device lock.
 func (m *Manager) checkTrust(ctx context.Context, dev Device, identityKey []byte) error {
-	state, err := m.store.Trust(ctx, identityKey)
+	state, err := m.store.Trust(ctx, dev, identityKey)
 	if err != nil {
 		return fmt.Errorf("load trust state: %w", err)
 	}
@@ -541,7 +541,7 @@ func (m *Manager) checkTrust(ctx context.Context, dev Device, identityKey []byte
 	if err := m.trustResolver(ctx, dev, identityKey); err != nil {
 		return err
 	}
-	return m.store.SetTrust(ctx, identityKey, TrustTrusted)
+	return m.store.SetTrust(ctx, dev, identityKey, TrustTrusted)
 }
 
 // getOrCreateActiveSession returns an existing session for dev, or
@@ -812,8 +812,8 @@ func (m *Manager) signedPreKeyByID(ctx context.Context, id uint32) (SignedPreKey
 // peer has no session for and could only ever fail to decrypt. Dropping
 // them forces the next message to each peer to carry a fresh X3DH key
 // exchange, which is what lets the far side bind a session to the new ID.
-// Trust decisions survive (they are keyed by identity key, which doesn't
-// change), so no peer has to re-verify anything.
+// Trust decisions survive (they are keyed by JID and identity key, which
+// don't change), so no peer has to re-verify anything.
 //
 // Rotation is not complete when this returns. The caller still owns the
 // transport-side half, in this order: publish the bundle (so the new device

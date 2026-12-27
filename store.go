@@ -79,15 +79,19 @@ type SessionStore interface {
 	DeleteAllSessions(ctx context.Context) error
 }
 
-// TrustStore persists trust decisions. Trust is bound to an identity key
-// (its fingerprint) rather than a Device, since that key - not the device ID
-// - is OMEMO's actual security anchor. identityKey bytes differ by protocol
-// (see IdentityStore) but never collide across protocols since Ed25519 and
-// Curve25519 keys occupy the same 32-byte space with effectively disjoint
-// values, and callers additionally scope Store instances per protocol.
+// TrustStore persists trust decisions. A decision is about an identity key
+// as a contact's: implementations MUST key it by dev.JID and identityKey
+// together. By the key alone, a contact's trusted key listed among another
+// contact's devices would be trusted there too, and blocking it would block
+// it for both. dev.ID is not part of the decision: the key, not the device
+// ID, is OMEMO's security anchor, and it outlives a re-numbered device.
+// identityKey bytes differ by protocol (see IdentityStore) but never collide
+// across protocols since Ed25519 and Curve25519 keys occupy the same 32-byte
+// space with effectively disjoint values, and callers additionally scope
+// Store instances per protocol.
 type TrustStore interface {
-	Trust(ctx context.Context, identityKey []byte) (TrustState, error)
-	SetTrust(ctx context.Context, identityKey []byte, state TrustState) error
+	Trust(ctx context.Context, dev Device, identityKey []byte) (TrustState, error)
+	SetTrust(ctx context.Context, dev Device, identityKey []byte, state TrustState) error
 }
 
 // DeviceStore persists known device lists (own and contacts') and the

@@ -24,17 +24,20 @@ type Store struct {
 	nextPreKeyID uint32
 
 	sessions map[omemo.Device][]byte
-	trust    map[string]omemo.TrustState // keyed by identity key bytes
+	trust    map[trustKey]omemo.TrustState
 	devices  map[string][]omemo.DeviceID
 	remoteID map[omemo.Device][]byte
 }
+
+// trustKey is what a trust decision is about: identityKey as jid's.
+type trustKey struct{ jid, identityKey string }
 
 // New returns an empty Store.
 func New() *Store {
 	return &Store{
 		preKeys:  make(map[uint32]omemo.PreKeyRecord),
 		sessions: make(map[omemo.Device][]byte),
-		trust:    make(map[string]omemo.TrustState),
+		trust:    make(map[trustKey]omemo.TrustState),
 		devices:  make(map[string][]omemo.DeviceID),
 		remoteID: make(map[omemo.Device][]byte),
 	}
@@ -163,16 +166,16 @@ func (s *Store) DeleteAllSessions(context.Context) error {
 	return nil
 }
 
-func (s *Store) Trust(_ context.Context, identityKey []byte) (omemo.TrustState, error) {
+func (s *Store) Trust(_ context.Context, dev omemo.Device, identityKey []byte) (omemo.TrustState, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.trust[string(identityKey)], nil
+	return s.trust[trustKey{dev.JID, string(identityKey)}], nil
 }
 
-func (s *Store) SetTrust(_ context.Context, identityKey []byte, state omemo.TrustState) error {
+func (s *Store) SetTrust(_ context.Context, dev omemo.Device, identityKey []byte, state omemo.TrustState) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.trust[string(identityKey)] = state
+	s.trust[trustKey{dev.JID, string(identityKey)}] = state
 	return nil
 }
 

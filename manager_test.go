@@ -398,11 +398,86 @@ func TestKeyTransportForUndecidedDevice(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("RemoteIdentityKey: %v, %v", ok, err)
 	}
-	if err := store.SetTrust(ctx, key, omemo.TrustUntrusted); err != nil {
+	if err := store.SetTrust(ctx, bob, key, omemo.TrustUntrusted); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := alice.EncryptKeyTransportFor(ctx, bob); !errors.Is(err, omemo.ErrBlockedDevice) {
 		t.Fatalf("key transport to a blocked device: %v, want ErrBlockedDevice", err)
+	}
+}
+
+// TestTrustIsPerContact checks a decision on a key as one contact's says
+// nothing about the same key listed among another contact's devices.
+func TestTrustIsPerContact(t *testing.T) {
+	for _, protocol := range protocols {
+		t.Run(protocol.String(), func(t *testing.T) { testTrustIsPerContact(t, protocol) })
+	}
+}
+
+func testTrustIsPerContact(t *testing.T, protocol omemo.Protocol) {
+	ctx := context.Background()
+	net := newFakeNetwork()
+	store := memstore.New()
+	if err := omemo.InitIdentity(ctx, store, "alice@example.com", 1, protocol); err != nil {
+		t.Fatal(err)
+	}
+	alice, err := omemo.NewManager(ctx, store, fakeTransport{net: net}, protocol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setup(t, ctx, net, "bob@example.com", 1, protocol)
+	setup(t, ctx, net, "mallory@example.com", 5, protocol)
+	bob := omemo.Device{JID: "bob@example.com", ID: 1}
+	mallory := omemo.Device{JID: "mallory@example.com", ID: 5}
+	planted := omemo.Device{JID: bob.JID, ID: mallory.ID}
+
+	// The server lists Mallory's device as Bob's.
+	bundle := net.bundles[mallory]
+	bundle.Device = planted
+	net.bundles[planted] = bundle
+	net.devices[bob.JID] = omemo.DeviceList{JID: bob.JID, Devices: []omemo.DeviceID{bob.ID, planted.ID}}
+
+	// A key transport stores each device's identity key.
+	keys := map[omemo.Device][]byte{}
+	for _, dev := range []omemo.Device{bob, mallory, planted} {
+		if _, err := alice.EncryptKeyTransportFor(ctx, dev); err != nil {
+			t.Fatalf("key transport to %v: %v", dev, err)
+		}
+		key, ok, err := store.RemoteIdentityKey(ctx, dev)
+		if err != nil || !ok {
+			t.Fatalf("RemoteIdentityKey(%v): %v, %v", dev, ok, err)
+		}
+		keys[dev] = key
+	}
+	if !bytes.Equal(keys[planted], keys[mallory]) {
+		t.Fatal("the planted device doesn't have Mallory's key")
+	}
+	for _, dev := range []omemo.Device{bob, mallory} {
+		if err := store.SetTrust(ctx, dev, keys[dev], omemo.TrustTrusted); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	msg, devErrs, err := alice.EncryptMessage(ctx, bob.JID, []byte("for bob only"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msg.Keys) != 1 || msg.Keys[0].Device != bob.ID {
+		t.Fatalf("encrypted for %d devices, want Bob's own only", len(msg.Keys))
+	}
+	if len(devErrs) != 1 || devErrs[0].Device != planted || !errors.Is(devErrs[0].Err, omemo.ErrUntrustedDevice) {
+		t.Fatalf("device errors %v, want ErrUntrustedDevice for the planted device", devErrs)
+	}
+
+	// Blocking the key as Bob's leaves Mallory's own device alone.
+	if err := store.SetTrust(ctx, planted, keys[planted], omemo.TrustUntrusted); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := alice.EncryptKeyTransportFor(ctx, planted); !errors.Is(err, omemo.ErrBlockedDevice) {
+		t.Fatalf("key transport to the blocked device: %v, want ErrBlockedDevice", err)
+	}
+	if _, _, err := alice.EncryptMessage(ctx, mallory.JID, []byte("for mallory")); err != nil {
+		t.Fatalf("encrypting to Mallory: %v", err)
 	}
 }
 
