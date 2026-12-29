@@ -1,8 +1,9 @@
-// Package omemo implements the OMEMO 2 protocol (XEP-0384) as a transport-
-// and storage-independent orchestration layer on top of a Signal-protocol
-// backend. It builds and parses OMEMO protocol objects, manages device,
-// session, bundle and trust state, and decides when cryptographic operations
-// happen - it never implements cryptography itself.
+// Package omemo implements OMEMO 2 (XEP-0384) and legacy OMEMO 1
+// (eu.siacs.conversations.axolotl) as a transport- and storage-independent
+// orchestration layer on top of a Signal-protocol backend. It builds and
+// parses OMEMO protocol objects, manages device, session, bundle and trust
+// state, and decides when cryptographic operations happen - it never
+// implements cryptography itself.
 package omemo
 
 import (

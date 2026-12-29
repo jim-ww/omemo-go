@@ -1,7 +1,8 @@
 # omemo-go
 
-A Go implementation of [OMEMO 2](https://xmpp.org/extensions/xep-0384.html) (XEP-0384) as a
-transport- and storage-independent protocol layer.
+A Go implementation of [OMEMO 2](https://xmpp.org/extensions/xep-0384.html) (XEP-0384) and
+legacy OMEMO 1 (`eu.siacs.conversations.axolotl`) as a transport- and storage-independent
+protocol layer.
 
 `omemo-go` owns device state, session lifecycle, bundle management and trust decisions. It builds
 and parses OMEMO protocol objects and decides when X3DH/Double Ratchet operations happen, but never
@@ -19,6 +20,15 @@ XMPP client
  xochimilco  (X3DH + Double Ratchet)
 ```
 
+## Protocols
+
+- `ProtocolV2` (the default) is OMEMO 2, XEP-0384 (`urn:xmpp:omemo:2`), with Ed25519 identity keys.
+- `ProtocolV1` is legacy OMEMO 1 (`eu.siacs.conversations.axolotl`), the pre-standardization
+  protocol used by Conversations, with Curve25519 identity keys signed via XEdDSA.
+
+A `Store` and its `Manager` are scoped to exactly one protocol. An account that speaks both needs
+a separate `Store` and `Manager` for each.
+
 ## Install
 
 ```
@@ -33,15 +43,16 @@ fetch), or use `memstore.New()` to get started.
 ```go
 ctx := context.Background()
 store := memstore.New()
+protocol := omemo.ProtocolV2 // or omemo.ProtocolV1 for legacy OMEMO 1
 
-if err := omemo.InitIdentity(ctx, store, "alice@example.com", 1); err != nil {
+if err := omemo.InitIdentity(ctx, store, "alice@example.com", 1, protocol); err != nil {
     log.Fatal(err)
 }
 
-mgr, err := omemo.NewManager(ctx, store, transport,
-    omemo.WithTrustResolver(func(ctx context.Context, dev omemo.Device, key ed25519.PublicKey) error {
-        // Verify the fingerprint (e.g. prompt the user), or return an error
-        // to refuse the device. Returning nil trusts and persists the decision.
+mgr, err := omemo.NewManager(ctx, store, transport, protocol,
+    omemo.WithTrustResolver(func(ctx context.Context, dev omemo.Device, key []byte) error {
+        // Verify the device's identity key / fingerprint, or return an error
+        // to refuse it. Returning nil trusts and persists the decision for dev's JID.
         return nil
     }),
 )
@@ -76,9 +87,9 @@ device-list exchange (e.g. XMPP PEP), which OMEMO's own state machine drives on 
 
 ## Status
 
-Core protocol state machine (identity/bundle/session/trust management, multi-device encrypt,
-best-effort fan-out, key-transport messages) is implemented and covered by an end-to-end test in
-`manager_test.go`. Not included:
+Core protocol state machines for both OMEMO 2 and legacy OMEMO 1 (identity/bundle/session/trust
+management, multi-device encrypt, best-effort fan-out, key-transport messages) are implemented
+and covered by an end-to-end test in `manager_test.go`. Not included:
 
 - An XML (de)serialization adapter for a specific XMPP library - `Bundle`,
   `DeviceList` and `EncryptedMessage` are plain Go structs, independent of any wire format.
